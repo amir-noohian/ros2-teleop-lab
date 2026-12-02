@@ -3,7 +3,7 @@
 #include <memory>
 #include <thread>
 // #include <mutex>
-// #include <atomic>
+#include <atomic>
 // #include <cmath>
 // #include <limits>
 // #include <deque>
@@ -23,6 +23,32 @@
 
 #include "rclcpp_lifecycle/lifecycle_node.hpp"
 #include "rclcpp_lifecycle/lifecycle_publisher.hpp"
+
+
+class FollowerHardware
+{
+public:
+  virtual ~FollowerHardware() = default;
+  virtual double read_position() const = 0;
+  virtual void write_force(double force) = 0;
+};
+
+class SimulatedFollowerHardware final : public FollowerHardware
+{
+public:
+  double read_position() const override
+  {
+    return 0.0;
+  }
+
+  void write_force(double force) override
+  {
+    commanded_force_ = force;
+  }
+
+private:
+  double commanded_force_ = 0.0;
+};
 
 int main(int argc, char * argv[])
 {
@@ -129,6 +155,8 @@ int main(int argc, char * argv[])
     double position;
     double velocity;
     bool valid;
+    std::chrono::steady_clock::time_point received_at{};
+    double spring_gain{2.0};
     };
 
     realtime_tools::RealtimeBuffer<MotionSample> motion_buffer(
@@ -136,24 +164,24 @@ int main(int argc, char * argv[])
 
     auto position_sub = node->create_subscription<LeaderState>(
     "leader/position", rclcpp::QoS(1).best_effort().durability_volatile(),
-    [&force_pub, &active_goal, &count, &last_position, make_result,
+    [&active_goal, &count, &last_position, make_result,
     &motion_buffer, &node](
     LeaderState::ConstSharedPtr sample)
     {
 
-    motion_buffer.writeFromNonRT(
-    MotionSample{sample->position, sample->velocity, true});
-
-
-        RCLCPP_INFO(rclcpp::get_logger("follower"), "Processing position %.2f rad",
-            sample->position);
-
-    if (force_pub && force_pub->is_activated()) {
-    Force force;
     const double spring_gain = node->get_parameter("spring_gain").as_double();
-    force.data = -spring_gain * sample->position;
-    force_pub->publish(force);
-    }
+
+    motion_buffer.writeFromNonRT(MotionSample{
+      sample->position,
+      sample->velocity,
+      true,
+      std::chrono::steady_clock::now(),
+      spring_gain
+    });
+
+
+    RCLCPP_INFO(rclcpp::get_logger("follower"), "Processing position %.2f rad",
+        sample->position);
 
       if (!active_goal || active_goal->is_canceling()) {
         return;
@@ -186,24 +214,83 @@ int main(int argc, char * argv[])
     rclcpp::ExecutorOptions{}, 2);
   executor.add_node(node->get_node_base_interface());
 
-    std::thread worker(
-    [logger = node->get_logger(), &motion_buffer]() {
-        while (rclcpp::ok()) {
+  std::atomic<double> latest_force{0.0};
+
+  std::uint64_t control_ticks = 0;
+  std::uint64_t deadline_misses = 0;
+  double worst_start_lateness_us = 0.0;
+
+  SimulatedFollowerHardware simulated_hardware;
+  FollowerHardware & hardware = simulated_hardware;
+
+  std::thread worker(
+    [logger = node->get_logger(), &hardware, &motion_buffer, &latest_force, &control_ticks, &deadline_misses, &worst_start_lateness_us]() {
+      using Clock = std::chrono::steady_clock;
+      const auto period = std::chrono::milliseconds(10);
+      const auto stale_after = std::chrono::milliseconds(300);
+      auto next_tick = Clock::now();
+
+
+      while (rclcpp::ok()) {
+
+
+      const auto started_at = Clock::now();
+      const double lateness_us =
+        std::chrono::duration<double, std::micro>(started_at - next_tick).count();
+
+      ++control_ticks;
+      if (lateness_us > worst_start_lateness_us) {
+        worst_start_lateness_us = lateness_us;
+}
+
         const MotionSample sample = *motion_buffer.readFromRT();
+        const auto now = Clock::now();
+        const bool fresh =
+          sample.valid && now - sample.received_at <= stale_after;
 
-        if (sample.valid) {
-            RCLCPP_INFO(logger, "Worker read %.2f rad at %.2f rad/s",
-            sample.position, sample.velocity);
-        } else {
-            RCLCPP_INFO(logger, "Worker waiting for first sample");
+        const double local_position = hardware.read_position();
+        const double candidate_force =
+          fresh ? -sample.spring_gain * (sample.position - local_position) : 0.0;
+
+        hardware.write_force(candidate_force);
+        latest_force.store(candidate_force);
+
+        const auto finished_at = Clock::now();
+        next_tick += period;
+
+        if (finished_at >= next_tick) {
+          ++deadline_misses;
+          next_tick = finished_at + period;
         }
 
-        std::this_thread::sleep_for(std::chrono::seconds(1));
-        }
+        std::this_thread::sleep_until(next_tick);
+      }
     });
+
+
+    auto force_timer = node->create_wall_timer(
+    std::chrono::milliseconds(100),
+    [&force_pub, &latest_force]() {
+      if (!force_pub || !force_pub->is_activated()) {
+        return;
+      }
+
+      Force message;
+      message.data = latest_force.load();
+      force_pub->publish(message);
+    });
+
 
   executor.spin();
   rclcpp::shutdown();
   worker.join();
+
+  RCLCPP_INFO(node->get_logger(),
+  "Control ticks: %llu | Deadline misses: %llu | Worst start lateness: %.1f us",
+  static_cast<unsigned long long>(control_ticks),
+  static_cast<unsigned long long>(deadline_misses),
+  worst_start_lateness_us);
+
+
   return 0;
 }
