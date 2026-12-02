@@ -77,4 +77,21 @@ install(TARGETS collect_samples_client DESTINATION lib/${PROJECT_NAME})
 
 install(DIRECTORY launch DESTINATION share/${PROJECT_NAME})
 
+add_executable(teleop_pair src/teleop_pair.cpp)
+ament_target_dependencies(teleop_pair rclcpp teleop_interfaces)
+install(TARGETS teleop_pair DESTINATION lib/${PROJECT_NAME})
+
+add_executable(ros_rtt src/ros_rtt.cpp)
+ament_target_dependencies(ros_rtt rclcpp teleop_interfaces)
+install(TARGETS ros_rtt DESTINATION lib/${PROJECT_NAME})
+
+add_executable(udp_echo src/udp_echo.cpp)
+install(TARGETS udp_echo DESTINATION lib/${PROJECT_NAME})
+
+find_package(Threads REQUIRED)
+add_executable(udp_probe src/udp_probe.cpp)
+target_link_libraries(udp_probe Threads::Threads)
+install(TARGETS udp_probe DESTINATION lib/${PROJECT_NAME})
+
+
 ament_package()
