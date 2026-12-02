@@ -1,0 +1,9 @@
+# Goal: how many new position samples to collect.
+uint32 sample_count
+---
+# Result: how many samples were collected and the last position in radians.
+uint32 samples_collected
+float64 last_position
+---
+# Feedback: how many samples have been collected so far.
+uint32 samples_collected
